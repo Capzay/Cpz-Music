@@ -20,6 +20,9 @@ pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config())
         .connect_timeout(Duration::from_secs(8))
+        // Per read, so long downloads are fine, but a request on a connection
+        // that has gone dead (one bar of signal) fails instead of hanging.
+        .read_timeout(Duration::from_secs(20))
         .build()
         .expect("a client with a preconfigured TLS config always builds")
 }

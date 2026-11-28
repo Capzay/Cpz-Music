@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cpz_core::api::{Api, ApiError, ClientRelease, fetch_config};
+use cpz_core::api::{Api, ApiError, ApiResult, ClientRelease, fetch_config};
 use cpz_core::audio::Output;
 use cpz_core::auth::{Credentials, Pkce, Session, SupabaseAuth, authorize_url};
 use cpz_core::downloads::Downloads;
@@ -19,6 +19,8 @@ use cpz_core::store::Store;
 use cpz_core::types::{
     AlbumSummary, ArtistCard, ClientConfig, PlayerTrack, Settings, Stats, StatsPeriod,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use slint::{ComponentHandle, Image, Weak};
 
 use crate::art::{Art, Pixels};
@@ -33,6 +35,8 @@ const CONFIG_KEY: &str = "client-config";
 const SESSION_KEY: &str = "session";
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long opening the library waits on the server before carrying on without it.
+const START_WAIT: Duration = Duration::from_secs(3);
 /// Edits sync straight away; this catches ones made on other devices.
 const PLAYLIST_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// How often to ask the server whether a newer build of the app is out.
@@ -520,6 +524,28 @@ impl Ctx {
         self.ui(|ui| ui.global::<App>().set_page("signin".into()));
     }
 
+    /// True when the server refused the account as not the library's owner, in
+    /// which case it is back on the sign-in screen saying so. Unreachable is
+    /// fine: the app works offline.
+    fn check_owner(&self, claimed: ApiResult<()>) -> bool {
+        match claimed {
+            Err(ApiError::Status(status)) if status.as_u16() == 401 => {
+                let _ = self.shared.store.remove(SESSION_KEY);
+                self.ui(|ui| {
+                    let app = ui.global::<App>();
+                    app.set_page("signin".into());
+                    app.set_setup_error("That GitHub account doesn't own this library.".into());
+                });
+                true
+            }
+            Err(err) => {
+                tracing::warn!("could not stamp the owner flag: {err}");
+                false
+            }
+            Ok(()) => false,
+        }
+    }
+
     /// Opens everything a signed-in session needs and shows the library.
     async fn start(&self, server: String, config: ClientConfig, session: Session) {
         let store = self.shared.store.clone();
@@ -547,20 +573,26 @@ impl Ctx {
         // not the library's owner; unreachable is fine, the app works offline.
         // The saved settings can predate the server learning its public
         // address, so a fresh copy is fetched alongside; offline, the saved one does.
-        let (claimed, fresh) = tokio::join!(api.claim_owner(), fetch_config(&http, &server));
-        match claimed {
-            Err(ApiError::Status(status)) if status.as_u16() == 401 => {
-                let _ = store.remove(SESSION_KEY);
-                self.ui(|ui| {
-                    let app = ui.global::<App>();
-                    app.set_page("signin".into());
-                    app.set_setup_error("That GitHub account doesn't own this library.".into());
-                });
-                return;
+        // A weak signal can leave both hanging, so they get a few seconds before
+        // the library opens without them; the owner check then finishes behind it.
+        let checks = async { tokio::join!(api.claim_owner(), fetch_config(&http, &server)) };
+        let fresh = match tokio::time::timeout(START_WAIT, checks).await {
+            Ok((claimed, fresh)) => {
+                if self.check_owner(claimed) {
+                    return;
+                }
+                fresh.ok()
             }
-            Err(err) => tracing::warn!("could not stamp the owner flag: {err}"),
-            Ok(()) => {}
-        }
+            Err(_) => {
+                let (ctx, api) = (self.clone(), api.clone());
+                tokio::spawn(async move {
+                    if ctx.check_owner(api.claim_owner().await) {
+                        ctx.sign_out();
+                    }
+                });
+                None
+            }
+        };
 
         let downloads = Arc::new(Downloads::new(
             store.clone(),
@@ -568,11 +600,11 @@ impl Ctx {
         ));
         let listens = Arc::new(Listens::new(store.clone()));
         let config = match fresh {
-            Ok(fresh) => {
+            Some(fresh) => {
                 let _ = store.set(CONFIG_KEY, &fresh);
                 fresh
             }
-            Err(_) => config,
+            None => config,
         };
         let public_server = discord_server(&server, config.public_url.as_deref());
 
@@ -610,7 +642,10 @@ impl Ctx {
             art,
         });
         *self.shared.services.lock().unwrap() = Some(services.clone());
-        tokio::spawn(async move { listens.flush(&api).await });
+        {
+            let (listens, api) = (listens.clone(), api.clone());
+            tokio::spawn(async move { listens.flush(&api).await });
+        }
 
         self.watch_hub(&services);
         self.watch_updates(&services);
@@ -628,6 +663,9 @@ impl Ctx {
                     return;
                 }
                 ctx.sync_playlists_now(&services).await;
+                // Listens heard offline go up once the signal is back, even if
+                // nothing else plays.
+                listens.flush(&services.api).await;
             }
         });
         let ctx = self.clone();
@@ -846,6 +884,33 @@ impl Ctx {
         self.ui(|ui| ui.global::<App>().set_offline(false));
     }
 
+    /// Asks the server and keeps the answer on the device. With no signal, or
+    /// the server down, the last copy comes back instead, marked not fresh, so
+    /// the library can still be browsed to whatever is downloaded.
+    async fn kept<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        fetch: impl Future<Output = ApiResult<T>>,
+    ) -> ApiResult<(T, bool)> {
+        match fetch.await {
+            Ok(value) => {
+                self.reached();
+                let _ = self.shared.store.set(key, &value);
+                Ok((value, true))
+            }
+            Err(err) if err.is_retryable() && !matches!(err, ApiError::SignedOut) => {
+                match self.shared.store.get(key) {
+                    Ok(Some(value)) => {
+                        self.ui(|ui| ui.global::<App>().set_offline(true));
+                        Ok((value, false))
+                    }
+                    _ => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn busy(&self) {
         self.ui(|ui| ui.global::<App>().set_busy(true));
     }
@@ -862,10 +927,13 @@ impl Ctx {
                     Some(albums) => albums,
                     None => {
                         self.busy();
-                        match api.albums().await {
-                            Ok(albums) => {
-                                self.reached();
-                                *self.shared.albums.lock().unwrap() = Some(albums.clone());
+                        match self.kept("library:albums", api.albums()).await {
+                            Ok((albums, fresh)) => {
+                                // A saved copy is not kept in memory, so the
+                                // next visit asks the server again.
+                                if fresh {
+                                    *self.shared.albums.lock().unwrap() = Some(albums.clone());
+                                }
                                 albums
                             }
                             Err(err) => return self.failed(generation, err),
@@ -880,10 +948,11 @@ impl Ctx {
                     Some(artists) => artists,
                     None => {
                         self.busy();
-                        match api.artists().await {
-                            Ok(artists) => {
-                                self.reached();
-                                *self.shared.artists.lock().unwrap() = Some(artists.clone());
+                        match self.kept("library:artists", api.artists()).await {
+                            Ok((artists, fresh)) => {
+                                if fresh {
+                                    *self.shared.artists.lock().unwrap() = Some(artists.clone());
+                                }
                                 artists
                             }
                             Err(err) => return self.failed(generation, err),
@@ -902,11 +971,13 @@ impl Ctx {
                     view::with(|v| v.album_tracks.set_vec(Vec::new()));
                 });
                 self.busy();
-                let album = match api.album(id).await {
-                    Ok(album) => album,
+                let album = match self
+                    .kept(&format!("library:album:{id}"), api.album(id))
+                    .await
+                {
+                    Ok((album, _)) => album,
                     Err(err) => return self.failed(generation, err),
                 };
-                self.reached();
                 if !self.current(generation) {
                     return;
                 }
@@ -954,11 +1025,13 @@ impl Ctx {
                     });
                 });
                 self.busy();
-                let artist = match api.artist(id).await {
-                    Ok(artist) => artist,
+                let artist = match self
+                    .kept(&format!("library:artist:{id}"), api.artist(id))
+                    .await
+                {
+                    Ok((artist, _)) => artist,
                     Err(err) => return self.failed(generation, err),
                 };
-                self.reached();
                 if !self.current(generation) {
                     return;
                 }

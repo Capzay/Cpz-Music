@@ -1184,6 +1184,7 @@ dependencies = [
  "reqwest",
  "self-replace",
  "semver",
+ "serde",
  "serde_json",
  "sha2",
  "slint",

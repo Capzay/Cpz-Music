@@ -151,6 +151,8 @@ export global Playback {
 
     in-out property <bool> show-queue;
     in-out property <bool> show-devices;
+    // A playlist (or the list the queue came from) is being fetched again.
+    in property <bool> refreshing;
 
     callback toggle();
     callback next();
@@ -163,4 +165,6 @@ export global Playback {
     callback jump-to(int);
     callback remove(int);
     callback claim();
+    // Syncs playlists and reloads the queue from the list it was played from.
+    callback refresh-queue();
 }

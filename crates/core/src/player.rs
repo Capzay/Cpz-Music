@@ -63,6 +63,12 @@ pub enum Command {
     JumpTo {
         index: usize,
     },
+    /// Replaces the queue from a refreshed playlist or list, keeping the song
+    /// playing now at its current position when it is still queued.
+    #[serde(rename = "reloadQueue")]
+    ReloadQueue {
+        tracks: Vec<PlayerTrack>,
+    },
     Seek {
         time: f64,
     },
@@ -461,6 +467,14 @@ impl Core {
                 }
                 self.follow_queue(true);
             }
+            Command::ReloadQueue { tracks } => {
+                let playing = self.state.playing;
+                if self.queue.reload(tracks) {
+                    self.follow_queue(playing);
+                } else {
+                    self.save();
+                }
+            }
             Command::PlayNext { track } => self.queue.play_next(track),
             Command::Append { track } => {
                 let was_empty = self.queue.tracks().is_empty();
@@ -605,6 +619,7 @@ mod tests {
                 start: 0,
             },
             Command::ToggleShuffle,
+            Command::ReloadQueue { tracks: Vec::new() },
         ];
         for command in commands {
             let json = serde_json::to_string(&command).unwrap();
@@ -645,6 +660,10 @@ mod tests {
         assert_eq!(
             parse(serde_json::json!({ "type": "cycleRepeat" })),
             Command::CycleRepeat
+        );
+        assert_eq!(
+            parse(serde_json::json!({ "type": "reloadQueue", "tracks": [] })),
+            Command::ReloadQueue { tracks: Vec::new() }
         );
     }
 }

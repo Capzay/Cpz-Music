@@ -1,6 +1,7 @@
 //! Connects the screens to cpz-core: what each button does, and getting the
 //! answers back onto the screen.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,8 @@ const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// a broadcast that never arrived.
 const SETTINGS_RELOAD_EVERY: Duration = Duration::from_secs(15);
 const DISCORD_KEY: &str = "discord";
+/// Where the current queue was played from, so a refresh can reload that list.
+const QUEUE_ORIGIN_KEY: &str = "queue-origin";
 
 pub struct Paths {
     pub data: PathBuf,
@@ -137,6 +140,57 @@ struct Shared {
     /// Installed: start the new build once this one has closed.
     restart: AtomicBool,
     stats_period: Mutex<StatsPeriod>,
+    queue_origin: Mutex<Option<QueueOrigin>>,
+}
+
+/// Reloads a playlist into the queue. Songs added on top of the playlist (from
+/// a jam, or "add to queue") stay, and any new playlist songs join the end.
+fn playlist_refresh_tracks(queued: &[PlayerTrack], playlist: Vec<PlayerTrack>) -> Vec<PlayerTrack> {
+    let playlist_ids: HashSet<i32> = playlist.iter().map(|track| track.id).collect();
+    if queued.iter().all(|track| playlist_ids.contains(&track.id)) {
+        return playlist;
+    }
+    let mut tracks = queued.to_vec();
+    let mut seen: HashSet<i32> = queued.iter().map(|track| track.id).collect();
+    for track in playlist {
+        if seen.insert(track.id) {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+/// The list a queue was played from. Refresh uses this to fetch that list again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueOrigin {
+    Album(i32),
+    Artist(i32),
+    Playlist(String),
+    Downloads,
+}
+
+impl QueueOrigin {
+    fn encode(&self) -> String {
+        match self {
+            Self::Album(id) => format!("album:{id}"),
+            Self::Artist(id) => format!("artist:{id}"),
+            Self::Playlist(id) => format!("playlist:{id}"),
+            Self::Downloads => "downloads".into(),
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        if raw == "downloads" {
+            return Some(Self::Downloads);
+        }
+        let (kind, id) = raw.split_once(':')?;
+        match kind {
+            "album" => id.parse().ok().map(Self::Album),
+            "artist" => id.parse().ok().map(Self::Artist),
+            "playlist" if !id.is_empty() => Some(Self::Playlist(id.to_owned())),
+            _ => None,
+        }
+    }
 }
 
 /// Downloads asked for since the last batch finished.
@@ -238,6 +292,12 @@ pub fn normalise_server(raw: &str) -> Option<String> {
 
 impl Ctx {
     pub fn new(ui: &AppWindow, store: Arc<Store>, paths: Paths) -> Self {
+        let queue_origin = store
+            .get::<String>(QUEUE_ORIGIN_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(QueueOrigin::parse);
         Self {
             ui: ui.as_weak(),
             shared: Arc::new(Shared {
@@ -258,6 +318,7 @@ impl Ctx {
                 update: Mutex::new(None),
                 restart: AtomicBool::new(false),
                 stats_period: Mutex::new(StatsPeriod::default()),
+                queue_origin: Mutex::new(queue_origin),
             }),
         }
     }
@@ -449,8 +510,10 @@ impl Ctx {
     fn sign_out(&self) {
         let services = self.shared.services.lock().unwrap().take();
         let _ = self.shared.store.remove(SESSION_KEY);
+        let _ = self.shared.store.remove(QUEUE_ORIGIN_KEY);
         *self.shared.albums.lock().unwrap() = None;
         *self.shared.artists.lock().unwrap() = None;
+        *self.shared.queue_origin.lock().unwrap() = None;
         if let Some(services) = services {
             tokio::spawn(async move { services.api.credentials().sign_out().await });
         }
@@ -1288,6 +1351,7 @@ impl Ctx {
     fn play_list(&self, source: &str, start: usize) {
         let tracks = self.shared.lists.lock().unwrap().get(source).to_vec();
         if start < tracks.len() {
+            self.remember_queue_origin(source);
             self.send(Command::SetQueue { tracks, start });
         }
     }
@@ -1300,10 +1364,119 @@ impl Ctx {
         if tracks.is_empty() {
             return;
         }
+        self.remember_queue_origin(source);
         let start = fastrand::usize(..tracks.len());
         services.hub.send(Command::SetQueue { tracks, start });
         if !services.hub.state().player.queue.shuffle {
             services.hub.send(Command::ToggleShuffle);
+        }
+    }
+
+    fn remember_queue_origin(&self, source: &str) {
+        let origin = match source {
+            "album" => match self.shared.routes.lock().unwrap().last() {
+                Some(Route::Album(id)) => Some(QueueOrigin::Album(*id)),
+                _ => None,
+            },
+            "artist" => match self.shared.routes.lock().unwrap().last() {
+                Some(Route::Artist(id)) => Some(QueueOrigin::Artist(*id)),
+                _ => None,
+            },
+            "playlist" => self.open_playlist_id().map(QueueOrigin::Playlist),
+            "downloads" => Some(QueueOrigin::Downloads),
+            _ => None,
+        };
+        *self.shared.queue_origin.lock().unwrap() = origin.clone();
+        match origin {
+            Some(origin) => {
+                let _ = self.shared.store.set(QUEUE_ORIGIN_KEY, &origin.encode());
+            }
+            None => {
+                let _ = self.shared.store.remove(QUEUE_ORIGIN_KEY);
+            }
+        }
+    }
+
+    /// The stored origin, or a playlist whose songs are exactly the queue.
+    fn resolve_queue_origin(&self, services: &Services) -> Option<QueueOrigin> {
+        if let Some(origin) = self.shared.queue_origin.lock().unwrap().clone() {
+            return Some(origin);
+        }
+        let ids: Vec<i32> = services
+            .hub
+            .state()
+            .player
+            .queue
+            .tracks
+            .iter()
+            .map(|track| track.id)
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        services.playlists.list().into_iter().find_map(|playlist| {
+            let playlist_ids: Vec<i32> = playlist.tracks.iter().map(|track| track.id).collect();
+            (playlist_ids == ids).then_some(QueueOrigin::Playlist(playlist.uuid))
+        })
+    }
+
+    /// Syncs playlists, then reloads the queue from the list it came from.
+    /// The song playing now keeps its place and position when it is still queued.
+    fn refresh_queue(&self) {
+        let Some(services) = self.services() else {
+            return;
+        };
+        self.ui(|ui| ui.global::<Playback>().set_refreshing(true));
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            ctx.refresh_queue_now(&services).await;
+            ctx.ui(|ui| ui.global::<Playback>().set_refreshing(false));
+        });
+    }
+
+    async fn refresh_queue_now(&self, services: &Arc<Services>) {
+        if let Err(err) = services.playlists.sync_fresh(&services.api).await {
+            tracing::debug!("playlists not synced: {err}");
+        }
+        self.refresh_playlists();
+
+        let origin = self.resolve_queue_origin(services);
+        let tracks = match origin {
+            Some(QueueOrigin::Playlist(id)) => services.playlists.find(&id).map(|playlist| {
+                playlist_refresh_tracks(&services.hub.state().player.queue.tracks, playlist.tracks)
+            }),
+            Some(QueueOrigin::Album(id)) => match services.api.album(id).await {
+                Ok(album) => Some(album.tracks),
+                Err(err) => {
+                    tracing::debug!("album not refreshed: {err}");
+                    None
+                }
+            },
+            Some(QueueOrigin::Artist(id)) => match services.api.artist(id).await {
+                Ok(artist) => Some(artist.tracks),
+                Err(err) => {
+                    tracing::debug!("artist not refreshed: {err}");
+                    None
+                }
+            },
+            Some(QueueOrigin::Downloads) => {
+                self.refresh_downloads();
+                Some(
+                    services
+                        .downloads
+                        .list()
+                        .into_iter()
+                        .map(|download| download.track)
+                        .collect(),
+                )
+            }
+            None => None,
+        };
+        let Some(tracks) = tracks else {
+            return;
+        };
+        if services.hub.state().player.queue.tracks != tracks {
+            self.send(Command::ReloadQueue { tracks });
         }
     }
 
@@ -1800,6 +1973,17 @@ impl Ctx {
         let ctx = self.clone();
         playback.on_toggle_shuffle(move || ctx.send(Command::ToggleShuffle));
         let ctx = self.clone();
+        let weak = ui.as_weak();
+        playback.on_refresh_queue(move || {
+            if weak
+                .upgrade()
+                .is_some_and(|ui| ui.global::<Playback>().get_refreshing())
+            {
+                return;
+            }
+            ctx.refresh_queue();
+        });
+        let ctx = self.clone();
         playback.on_cycle_repeat(move || ctx.send(Command::CycleRepeat));
         let ctx = self.clone();
         playback.on_jump_to(move |index| {
@@ -1845,6 +2029,57 @@ mod tests {
             "https://pi.example.com"
         );
         assert_eq!(discord_server("http://pi:3006", None), "http://pi:3006");
+    }
+
+    fn track(id: i32) -> PlayerTrack {
+        PlayerTrack {
+            id,
+            title: format!("Track {id}"),
+            duration: Some(180.0),
+            track_number: Some(id),
+            disc_number: 1,
+            artist: cpz_core::types::TrackArtist {
+                id: 1,
+                name: "Artist".into(),
+            },
+            album: cpz_core::types::TrackAlbum {
+                id: 1,
+                title: "Album".into(),
+                has_artwork: false,
+            },
+        }
+    }
+
+    #[test]
+    fn playlist_refresh_replaces_the_queue_when_it_is_still_the_playlist() {
+        let queued = vec![track(1), track(2)];
+        let playlist = vec![track(2), track(1), track(3)];
+        assert_eq!(playlist_refresh_tracks(&queued, playlist.clone()), playlist);
+    }
+
+    #[test]
+    fn playlist_refresh_keeps_songs_queued_on_top_of_the_playlist() {
+        let queued = vec![track(1), track(9), track(2)];
+        let playlist = vec![track(1), track(2), track(3)];
+        assert_eq!(
+            playlist_refresh_tracks(&queued, playlist),
+            vec![track(1), track(9), track(2), track(3)]
+        );
+    }
+
+    #[test]
+    fn queue_origin_round_trips() {
+        for origin in [
+            QueueOrigin::Album(12),
+            QueueOrigin::Artist(4),
+            QueueOrigin::Playlist("abc-def".into()),
+            QueueOrigin::Downloads,
+        ] {
+            assert_eq!(QueueOrigin::parse(&origin.encode()), Some(origin));
+        }
+        assert_eq!(QueueOrigin::parse("playlist:"), None);
+        assert_eq!(QueueOrigin::parse("search:1"), None);
+        assert_eq!(QueueOrigin::parse(""), None);
     }
 
     #[test]

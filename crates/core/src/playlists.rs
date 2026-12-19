@@ -228,6 +228,19 @@ impl Playlists {
         result
     }
 
+    /// Like [`Self::sync`], but waits out a sync already in flight so a manual
+    /// refresh does not reload from a snapshot that has not landed yet.
+    pub async fn sync_fresh(&self, api: &Api) -> ApiResult<()> {
+        loop {
+            if !self.syncing.swap(true, Ordering::AcqRel) {
+                let result = self.sync_once(api).await;
+                self.syncing.store(false, Ordering::Release);
+                return result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
     async fn sync_once(&self, api: &Api) -> ApiResult<()> {
         // Batched to the server's per-request limit; each answer is the full
         // snapshot, so only the last one is merged.

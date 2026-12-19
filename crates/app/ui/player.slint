@@ -276,24 +276,73 @@ component QueueRow inherits Rectangle {
     }
 }
 
-export component QueuePanel inherits SidePanel {
-    title: "Queue";
-    close => { Playback.show-queue = false; }
+export component QueuePanel inherits Rectangle {
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 12px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000099;
 
-    if Playback.queue.length == 0: Text {
-        text: "Nothing queued. Play an album or a song and it shows up here.";
-        color: Theme.muted;
-        font-size: Theme.size-body;
-        wrap: word-wrap;
-        vertical-alignment: top;
-    }
-    if Playback.queue.length > 0: ListView {
-        // Rows are in play order, so shuffled queues show what really comes next.
-        for item in Playback.queue: QueueRow {
-            item: item;
-            current: item.index == Playback.queue-index;
-            play => { Playback.jump-to(item.index); }
-            remove => { Playback.remove(item.index); }
+    // Swallows clicks so they do not reach the page underneath.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            padding-left: 8px;
+            spacing: 2px;
+            Text {
+                text: "Queue";
+                color: Theme.text;
+                font-size: Theme.size-title;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            // The phone queue covers Now Playing, so shuffle has to live here.
+            // Refresh pulls the playlist (or the list the queue came from) again
+            // without leaving the panel. Desktop keeps both on the player bar
+            // and the playlist page.
+            if Theme.compact: IconButton {
+                icon: @image-url("icons/refresh.svg");
+                size: 20px;
+                enabled: !Playback.refreshing;
+                y: (parent.height - self.height) / 2;
+                clicked => { Playback.refresh-queue(); }
+            }
+            if Theme.compact: IconButton {
+                icon: @image-url("icons/shuffle.svg");
+                size: 20px;
+                active: Playback.shuffle;
+                enabled: Playback.queue.length > 0;
+                y: (parent.height - self.height) / 2;
+                clicked => { Playback.toggle-shuffle(); }
+            }
+            IconButton {
+                icon: @image-url("icons/close.svg");
+                size: 16px;
+                y: (parent.height - self.height) / 2;
+                clicked => { Playback.show-queue = false; }
+            }
+        }
+
+        if Playback.queue.length == 0: Text {
+            text: "Nothing queued. Play an album or a song and it shows up here.";
+            color: Theme.muted;
+            font-size: Theme.size-body;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        if Playback.queue.length > 0: ListView {
+            // Rows are in play order, so shuffled queues show what really comes next.
+            for item in Playback.queue: QueueRow {
+                item: item;
+                current: item.index == Playback.queue-index;
+                play => { Playback.jump-to(item.index); }
+                remove => { Playback.remove(item.index); }
+            }
         }
     }
 }

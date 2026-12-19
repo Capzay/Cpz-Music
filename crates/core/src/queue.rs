@@ -140,6 +140,27 @@ impl Queue {
         !self.tracks.is_empty()
     }
 
+    /// Swaps in a new track list without treating it as a fresh play. The song
+    /// playing now stays current when it is still queued; otherwise the queue
+    /// moves to the same index, clamped. Returns whether the current track id
+    /// changed, so the player knows whether the audio has to be reloaded.
+    pub fn reload(&mut self, tracks: Vec<PlayerTrack>) -> bool {
+        let current_id = self.current().map(|track| track.id);
+        let old_index = self.index;
+        self.tracks = tracks;
+        if self.tracks.is_empty() {
+            self.index = 0;
+            self.order.clear();
+            self.pos = 0;
+            return current_id.is_some();
+        }
+        self.index = current_id
+            .and_then(|id| self.tracks.iter().position(|track| track.id == id))
+            .unwrap_or_else(|| old_index.min(self.tracks.len() - 1));
+        self.reshuffle_from(self.index);
+        self.current().map(|track| track.id) != current_id
+    }
+
     /// Plays a track: jumps to it if it is queued already, otherwise it becomes
     /// the whole queue.
     pub fn play(&mut self, track: PlayerTrack) {
@@ -490,6 +511,31 @@ mod tests {
         q.play(track(42));
         assert_eq!(q.tracks().len(), 1);
         assert_eq!(q.current().unwrap().id, 42);
+    }
+
+    #[test]
+    fn reload_keeps_the_current_track_when_it_is_still_queued() {
+        let mut q = queue(4, 2);
+        assert!(!q.reload((0..5).map(track).collect()));
+        assert_eq!(q.current().unwrap().id, 2);
+        assert_eq!(q.tracks().len(), 5);
+        assert_eq!(q.index(), 2);
+    }
+
+    #[test]
+    fn reload_moves_on_when_the_current_track_was_removed() {
+        let mut q = queue(4, 2);
+        assert!(q.reload(vec![track(0), track(1), track(3)]));
+        assert_eq!(q.current().unwrap().id, 3);
+        assert_eq!(q.index(), 2);
+    }
+
+    #[test]
+    fn reload_of_an_empty_list_clears_the_queue() {
+        let mut q = queue(3, 1);
+        assert!(q.reload(Vec::new()));
+        assert!(q.current().is_none());
+        assert!(q.tracks().is_empty());
     }
 
     #[test]

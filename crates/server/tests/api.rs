@@ -658,6 +658,7 @@ async fn a_guest_goes_from_invite_to_kicked() {
     let waiting = h.json("/api/jam/guest", &guest).await;
     assert_eq!(waiting, json!({ "status": "pending", "name": "Sam" }));
     assert_eq!(h.get(&stream, &guest).await.status(), 403);
+    assert_eq!(h.get("/api/jam/now", &guest).await.status(), 403);
     assert_eq!(
         h.post("/api/jam/add", &guest, json!({ "trackId": id }))
             .await
@@ -706,6 +707,14 @@ async fn a_guest_goes_from_invite_to_kicked() {
     assert_eq!(view["albums"][1]["tracks"][0]["title"], "01 Amber");
     assert_eq!(view["albums"][1]["tracks"].as_array().unwrap().len(), 2);
     assert_eq!(view["nowPlaying"]["track"], Value::Null);
+
+    // Listening along: the guest sees what the host's device last posted.
+    let playing = json!({ "track": { "id": id }, "isPlaying": true, "currentTime": 12.0 });
+    h.post("/api/now-playing", &host, playing).await;
+    let now = h.json("/api/jam/now", &guest).await;
+    assert_eq!(now["track"]["id"], id);
+    assert_eq!(now["isPlaying"], true);
+    assert!(now["currentTime"].as_f64().unwrap() >= 12.0);
 
     assert_eq!(
         h.post("/api/jam/add", &guest, json!({ "trackId": id }))
@@ -761,6 +770,7 @@ async fn a_guest_goes_from_invite_to_kicked() {
 
     // Locked out on the very next request, with no wait for a cache to expire.
     assert_eq!(h.get(&stream, &guest).await.status(), 401);
+    assert_eq!(h.get("/api/jam/now", &guest).await.status(), 401);
     assert_eq!(
         h.json("/api/settings", &host).await["participants"],
         json!([])
@@ -1201,6 +1211,7 @@ async fn serves_the_jam_and_overlay_pages_with_their_own_policy() {
             .to_str()
             .unwrap()
             .to_owned();
+        assert!(policy.contains("media-src 'self'"), "{path}");
         let nonce = policy
             .split("'nonce-")
             .nth(1)

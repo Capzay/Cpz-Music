@@ -117,7 +117,8 @@ pub fn is_guest_allowed(method: &Method, path: &str) -> bool {
     if method == Method::GET || method == Method::HEAD {
         return path.starts_with("/api/artwork/")
             || path.starts_with("/api/tracks/")
-            || path == "/api/jam/guest";
+            || path == "/api/jam/guest"
+            || path == "/api/jam/now";
     }
     method == Method::POST && (path == "/api/jam/add" || path == "/api/jam/leave")
 }
@@ -497,6 +498,7 @@ mod tests {
         assert!(is_guest_allowed(&Method::GET, "/api/tracks/1/stream"));
         assert!(is_guest_allowed(&Method::HEAD, "/api/artwork/1"));
         assert!(is_guest_allowed(&Method::GET, "/api/jam/guest"));
+        assert!(is_guest_allowed(&Method::GET, "/api/jam/now"));
         assert!(is_guest_allowed(&Method::POST, "/api/jam/add"));
         assert!(is_guest_allowed(&Method::POST, "/api/jam/leave"));
 

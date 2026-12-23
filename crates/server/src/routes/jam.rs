@@ -268,6 +268,21 @@ pub async fn kick(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Just what is playing, for a guest listening along. They poll this every second
+/// to stay in step with the host, so it leaves out the library `guest` sends.
+pub async fn now(
+    State(state): State<Shared>,
+    Extension(caller): Extension<Arc<Resolved>>,
+) -> ApiResult<Response> {
+    let Identity::Guest { pid, .. } = &caller.identity else {
+        return Err(ApiError::forbidden());
+    };
+    if !state.auth.guest_admitted(&state.db, pid).await? {
+        return Err(ApiError::Status(StatusCode::FORBIDDEN, "Not admitted"));
+    }
+    Ok(no_store(super::now_playing_snapshot(&state)))
+}
+
 #[derive(FromRow)]
 struct GuestAlbumRow {
     id: i32,

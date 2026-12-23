@@ -60,6 +60,9 @@
   .bar .art { width: 40px; height: 40px; }
   .progress { height: 2px; background: #ffffff14; }
   .progress div { height: 100%; background: #8b6cff; width: 0; }
+  .listen { margin: 0 0 6px; }
+  .listen[aria-pressed=true] { background: #1d1d24; }
+  .note { min-height: 18px; margin-bottom: 12px; text-align: center; }
   .gap { height: 16px; }
   [hidden] { display: none !important; }
 </style>
@@ -137,7 +140,8 @@ let shown = null;
 let bar = null;
 const added = {};
 
-function nowPlaying(state) {
+function nowPlaying(state, at = Date.now()) {
+  follow(state, at);
   const track = state && state.track;
   if (!track || !bar) {
     if (bar) bar.root.hidden = true;
@@ -153,7 +157,7 @@ function nowPlaying(state) {
   bar.duration = track.duration || 0;
   bar.base = state.currentTime || 0;
   bar.playing = state.isPlaying;
-  bar.at = Date.now();
+  bar.at = at;
   tick();
 }
 
@@ -165,6 +169,149 @@ function tick() {
   bar.fill.style.width = bar.duration ? `${(position / bar.duration) * 100}%` : "0";
 }
 setInterval(tick, 500);
+
+// ── Listening along ─────────────────────────────────────────────────────────
+
+const audio = new Audio();
+let listening = false;
+let listen = null; // The button and the line under it.
+let live = { id: null, playing: false, base: 0, duration: 0, at: 0 };
+let loaded = null;
+let failed = null;
+let jumped = false;
+let lastSeek = 0;
+let polling = false;
+
+/// Where the host is in the song right now.
+function hostPosition() {
+  const position = live.base + (live.playing ? (Date.now() - live.at) / 1000 : 0);
+  return live.duration ? Math.min(position, live.duration) : position;
+}
+
+function follow(state, at) {
+  const track = state && state.track;
+  const expected = hostPosition();
+  const id = track ? track.id : null;
+  const same = id === live.id;
+  live = {
+    id,
+    playing: Boolean(track && state.isPlaying),
+    base: (state && state.currentTime) || 0,
+    duration: (track && track.duration) || 0,
+    at,
+  };
+  if (same && Math.abs(hostPosition() - expected) > 1) jumped = true;
+  sync();
+}
+
+function sync() {
+  showListen();
+  if (!listening) return;
+  if (live.id === null) {
+    audio.pause();
+    return;
+  }
+  if (loaded !== live.id) {
+    loaded = live.id;
+    failed = null;
+    jumped = true;
+    audio.src = `/api/tracks/${live.id}/stream`;
+  }
+  if (failed === live.id) return;
+
+  // Seeking costs a rebuffer, so small drift is left alone, and a slow connection
+  // is not sent chasing the host more than once every few seconds.
+  const target = hostPosition();
+  const drift = Math.abs(audio.currentTime - target);
+  const due = jumped || Date.now() - lastSeek > 5000;
+  if (audio.readyState >= 1 && !audio.seeking && due) {
+    if (drift > 1) {
+      audio.currentTime = target;
+      lastSeek = Date.now();
+    }
+    jumped = false;
+  }
+
+  if (!live.playing) {
+    audio.pause();
+  } else if (audio.paused && !(live.duration && target >= live.duration - 1)) {
+    // Not in the last second: playing a finished song would start it over.
+    audio.play().catch((error) => {
+      if (error.name === "NotAllowedError") stopListening("Your browser stopped the sound. Tap to listen again.");
+    });
+  }
+}
+
+function showListen() {
+  if (!listen) return;
+  listen.button.textContent = listening ? "Stop listening" : "Listen along";
+  listen.button.setAttribute("aria-pressed", String(listening));
+  if (!listening) return;
+  let note = "";
+  if (live.id === null) note = "Nothing is playing yet. It starts when the host does.";
+  else if (failed === live.id) note = "This song can't be played in your browser. The next one might.";
+  else if (!live.playing) note = "The host has paused.";
+  listen.note.textContent = note;
+}
+
+function startListening() {
+  listening = true;
+  failed = null;
+  loaded = null;
+  sync();
+  // Phones only let a player make sound later if it was started inside a tap, so
+  // when the host is paused, start and stop it now.
+  if (loaded !== null && !live.playing) {
+    audio.play().catch(() => {});
+    audio.pause();
+  }
+  poll();
+}
+
+function stopListening(note = "") {
+  listening = false;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  loaded = null;
+  if (listen) listen.note.textContent = note;
+  showListen();
+}
+
+async function poll() {
+  if (!listening || polling) return;
+  polling = true;
+  const sent = Date.now();
+  try {
+    const response = await fetch("/api/jam/now", { cache: "no-store" });
+    if (response.ok) {
+      const state = await response.json();
+      // The position was read about halfway through the round trip.
+      if (listening) nowPlaying(state, (sent + Date.now()) / 2);
+    } else if (response.status === 401 || response.status === 403) {
+      stopListening();
+      refresh();
+    }
+  } catch {
+    // Offline for a moment; keep playing what is buffered.
+  } finally {
+    polling = false;
+  }
+}
+setInterval(poll, 1000);
+
+audio.addEventListener("loadedmetadata", sync);
+audio.addEventListener("ended", poll);
+audio.addEventListener("error", () => {
+  if (!listening || loaded === null) return;
+  failed = loaded;
+  showListen();
+});
+// Otherwise pausing from a lock screen or headset would be undone a second later.
+if ("mediaSession" in navigator) {
+  navigator.mediaSession.setActionHandler("play", startListening);
+  navigator.mediaSession.setActionHandler("pause", () => stopListening());
+}
 
 async function add(track, button) {
   added[track.id] = "adding";
@@ -252,6 +399,14 @@ function guestView(data) {
     el("div", { class: "row" }, bar.art, el("span", { class: "text" }, bar.title, bar.artist), bar.time),
     el("div", { class: "progress" }, bar.fill),
   );
+  listen = {
+    button: el(
+      "button",
+      { class: "primary listen", onclick: () => (listening ? stopListening() : startListening()) },
+      "Listen along",
+    ),
+    note: el("p", { class: "muted note", role: "status" }),
+  };
   root.replaceChildren(
     el(
       "main",
@@ -260,8 +415,10 @@ function guestView(data) {
         "header",
         {},
         el("h1", {}, data.hostName ? `${data.hostName}'s jam` : "Jam"),
-        el("p", {}, `You are in as ${data.name}. Pick something to add to the queue.`),
+        el("p", {}, `You are in as ${data.name}. Listen along, or pick something to add to the queue.`),
       ),
+      listen.button,
+      listen.note,
       search,
       list,
       leave,
@@ -288,6 +445,8 @@ async function refresh() {
   if (data.status !== shown) {
     shown = data.status;
     bar = null;
+    listen = null;
+    if (listening) stopListening();
     if (data.status === "none") {
       const error = params.get("error");
       message("Jam", error ? ERRORS[error] || "Something went wrong." : "Open the invite link you were sent to join.");
@@ -301,7 +460,8 @@ async function refresh() {
       guestView(data);
     }
   }
-  if (data.status === "admitted") nowPlaying(data.nowPlaying);
+  // While listening, the faster poll owns this; an older answer would skip the song back.
+  if (data.status === "admitted" && !listening) nowPlaying(data.nowPlaying);
 }
 
 if (location.pathname === "/jam/join") {

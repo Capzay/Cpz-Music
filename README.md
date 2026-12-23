@@ -17,8 +17,8 @@ Any device can act as a remote for whichever one is actually playing.
 - **Offline**: download songs and play them with no connection. Listens
   recorded offline are sent later, on the day they happened
 - **Listening stats** by week, month, year, or all time
-- **Jam mode**: send someone a link and they can queue songs from their phone's
-  browser without seeing anything else
+- **Jam mode**: send someone a link and they can listen along and queue songs
+  from their phone's browser without seeing anything else
 - **OBS overlay** showing the current song over a transparent background
 - **Discord status** from the desktop app
 - **Self-updates**: the apps fetch new builds from your own server

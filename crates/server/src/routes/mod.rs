@@ -122,6 +122,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/stats/listen", post(stats::listen))
         .route("/api/settings", get(jam::settings))
         .route("/api/jam/guest", get(jam::guest))
+        .route("/api/jam/now", get(jam::now))
         .route("/api/jam/add", post(jam::add))
         .route("/api/jam/leave", post(jam::leave))
         .route("/api/jam/start", post(jam::start))

@@ -159,20 +159,19 @@ pub fn show(ui: &AppWindow, state: &HubState, server: &str) {
             .map(|t| format!("{server}/api/artwork/{}", t.album.id))
             .unwrap_or_default();
 
-        // Discord: what is playing on any of your devices, while it plays.
-        let presence = current
-            .filter(|_| player.playing && desktop.discord_on)
-            .map(|t| Presence {
-                title: t.title.clone(),
-                artist: t.artist.name.clone(),
-                album: t.album.title.clone(),
-                artwork: artwork.clone(),
-            });
-        desktop.discord.send_if_modified(|shown| {
-            let changed = *shown != presence;
-            *shown = presence;
-            changed
+        // Discord: what is playing on any of your devices, including while paused
+        // so the elapsed clock can freeze and then resume from the same place.
+        let presence = current.filter(|_| desktop.discord_on).map(|t| Presence {
+            title: t.title.clone(),
+            artist: t.artist.name.clone(),
+            album: t.album.title.clone(),
+            artwork: artwork.clone(),
+            position: player.position,
+            duration: player.duration.or(t.duration),
+            playing: player.playing,
+            sampled_at: Instant::now(),
         });
+        desktop.discord.send_replace(presence);
 
         let (old_track, old_playing, (old_pos, at)) =
             (desktop.track, desktop.playing, desktop.reported);

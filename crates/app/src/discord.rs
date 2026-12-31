@@ -4,7 +4,7 @@
 //! on Windows): an op code and a length, both little-endian u32, then the JSON.
 //! Small enough that a crate for it would be more to audit than the protocol.
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,6 +16,8 @@ const CLIENT_ID: &str = "1493213988664774796";
 const RETRY: Duration = Duration::from_secs(15);
 /// Discord's frames are a few kilobytes; anything near this is not Discord.
 const MAX_FRAME: usize = 1 << 20;
+/// A jump bigger than this is a seek, not the clock moving on.
+const SEEK: f64 = 2.0;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -31,6 +33,19 @@ pub struct Presence {
     /// The cover's URL. Discord only fetches https, so anything else shows the
     /// app's own icon instead.
     pub artwork: String,
+    /// Playback position in seconds when this snapshot was taken.
+    pub position: f64,
+    pub duration: Option<f64>,
+    pub playing: bool,
+    /// When `position` was sampled, so a delayed SET_ACTIVITY can catch up.
+    pub sampled_at: Instant,
+}
+
+/// Discord RPC timestamps, in Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timestamps {
+    pub start: i64,
+    pub end: Option<i64>,
 }
 
 trait Pipe: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -120,11 +135,93 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<(u
     Ok((op, serde_json::from_slice(&data).unwrap_or(Value::Null)))
 }
 
+fn unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// Where playback is now, given a snapshot from `sampled_at`.
+fn live_position(presence: &Presence, now: Instant) -> f64 {
+    let mut position = presence.position.max(0.0);
+    if presence.playing {
+        position += now
+            .saturating_duration_since(presence.sampled_at)
+            .as_secs_f64();
+    }
+    match presence.duration {
+        Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
+        _ => position,
+    }
+}
+
+/// Start (and end) so Discord's elapsed clock reads `position`.
+///
+/// RPC timestamps are Unix seconds. While playing, `end` is the track end so a
+/// Listening activity can draw a time bar. While paused, `end` is now: Discord
+/// shows `min(end, now) - start`, which stays at the paused position.
+fn timestamps(now_secs: i64, position: f64, duration: Option<f64>, playing: bool) -> Timestamps {
+    let elapsed = position.max(0.0).floor() as i64;
+    let start = now_secs.saturating_sub(elapsed);
+    let end = if playing {
+        duration
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| start.saturating_add(d.floor() as i64))
+            .filter(|end| *end > start)
+    } else {
+        Some(now_secs.max(start))
+    };
+    Timestamps { start, end }
+}
+
+/// Whether Discord needs a new activity. Ordinary playback is left to Discord's
+/// clock; only a new song, pause, resume, seek, or newly known duration is sent.
+fn should_publish(
+    last: Option<&Presence>,
+    last_at: Instant,
+    next: &Option<Presence>,
+    now: Instant,
+) -> bool {
+    match (last, next) {
+        (None, None) => false,
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some(prev), Some(next)) => {
+            prev.title != next.title
+                || prev.artist != next.artist
+                || prev.album != next.album
+                || prev.artwork != next.artwork
+                || prev.playing != next.playing
+                || prev.duration != next.duration
+                || (live_position(next, now) - extrapolated(prev, last_at, now)).abs() > SEEK
+        }
+    }
+}
+
+fn extrapolated(prev: &Presence, last_at: Instant, now: Instant) -> f64 {
+    let mut position = live_position(prev, last_at);
+    if prev.playing {
+        position += now.saturating_duration_since(last_at).as_secs_f64();
+    }
+    match prev.duration {
+        Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
+        _ => position,
+    }
+}
+
 fn activity(presence: Option<&Presence>) -> Value {
+    activity_at(presence, unix_secs(), Instant::now())
+}
+
+fn activity_at(presence: Option<&Presence>, now_secs: i64, now: Instant) -> Value {
     let Some(p) = presence else {
         return Value::Null;
     };
     let cap = |text: &str| text.chars().take(128).collect::<String>();
+    let times = timestamps(now_secs, live_position(p, now), p.duration, p.playing);
+    let mut stamps = json!({ "start": times.start });
+    if let Some(end) = times.end {
+        stamps["end"] = json!(end);
+    }
     let mut activity = json!({
         // 2 is "Listening to".
         "type": 2,
@@ -134,8 +231,9 @@ fn activity(presence: Option<&Presence>) -> Value {
             "large_image": if p.artwork.starts_with("https://") { p.artwork.as_str() } else { "icon" },
             "large_text": cap(if p.album.is_empty() { &p.title } else { &p.album }),
             "small_image": "play",
-            "small_text": "Playing",
+            "small_text": if p.playing { "Playing" } else { "Paused" },
         },
+        "timestamps": stamps,
         "instance": false,
     });
     if !p.artist.is_empty() {
@@ -173,6 +271,8 @@ async fn session(
 
     let mut ready = false;
     let mut nonce = 0u64;
+    let mut last_sent: Option<Presence> = None;
+    let mut last_at = Instant::now();
     loop {
         let send = tokio::select! {
             frame = incoming.recv() => match frame {
@@ -192,7 +292,12 @@ async fn session(
                 if changed.is_err() {
                     return Ok(());
                 }
-                ready
+                ready && should_publish(
+                    last_sent.as_ref(),
+                    last_at,
+                    &wanted.borrow(),
+                    Instant::now(),
+                )
             }
         };
         if send {
@@ -204,6 +309,8 @@ async fn session(
                 "nonce": nonce.to_string(),
             });
             writer.write_all(&encode(OP_FRAME, &message)).await?;
+            last_sent = presence;
+            last_at = Instant::now();
         }
     }
 }
@@ -219,6 +326,19 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn song(position: f64, playing: bool) -> Presence {
+        Presence {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            artwork: "https://music.example/cover.jpg".into(),
+            position,
+            duration: Some(180.0),
+            playing,
+            sampled_at: Instant::now(),
+        }
+    }
 
     #[tokio::test]
     async fn frames_round_trip() {
@@ -238,12 +358,143 @@ mod tests {
             artist: "".into(),
             album: "".into(),
             artwork: "http://pi:3006/api/artwork/1".into(),
+            position: 0.0,
+            duration: Some(180.0),
+            playing: true,
+            sampled_at: Instant::now(),
         };
-        let activity = activity(Some(&presence));
+        let activity = activity_at(Some(&presence), 1_700_000_000, Instant::now());
         assert_eq!(activity["assets"]["large_image"], "icon");
         assert_eq!(activity["name"], "Cpz Music");
         assert_eq!(activity["assets"]["large_text"], "Song");
         assert!(activity.get("state").is_none());
         assert_eq!(super::activity(None), Value::Null);
+    }
+
+    #[test]
+    fn playing_from_the_start_puts_discord_at_zero() {
+        let times = timestamps(1_700_000_000, 0.0, Some(180.0), true);
+        assert_eq!(times.start, 1_700_000_000);
+        assert_eq!(times.end, Some(1_700_000_180));
+        let activity = activity_at(Some(&song(0.0, true)), 1_700_000_000, Instant::now());
+        assert_eq!(activity["timestamps"]["start"], 1_700_000_000);
+        assert_eq!(activity["timestamps"]["end"], 1_700_000_180);
+        // Seconds, not milliseconds: Discord RPC multiplies 10-digit values.
+        assert!(activity["timestamps"]["start"].as_i64().unwrap() < 10_000_000_000);
+    }
+
+    #[test]
+    fn elapsed_matches_the_playback_position() {
+        // The reported bug: every song opened at about 1:30. At 90s the start
+        // must sit 90 seconds in the past, not at the session's created_at.
+        let times = timestamps(1_700_000_090, 90.0, Some(200.0), true);
+        assert_eq!(times.start, 1_700_000_000);
+        assert_eq!(times.end, Some(1_700_000_200));
+        assert_eq!(1_700_000_090 - times.start, 90);
+    }
+
+    #[test]
+    fn seeking_moves_the_start_to_the_new_position() {
+        let before = timestamps(1_700_000_040, 40.0, Some(180.0), true);
+        let after = timestamps(1_700_000_040, 12.0, Some(180.0), true);
+        assert_eq!(before.start, 1_700_000_000);
+        assert_eq!(after.start, 1_700_000_028);
+        assert_eq!(after.end, Some(1_700_000_208));
+    }
+
+    #[test]
+    fn pausing_freezes_the_elapsed_time_at_the_current_position() {
+        let times = timestamps(1_700_000_045, 45.0, Some(180.0), false);
+        assert_eq!(times.start, 1_700_000_000);
+        // Discord clamps elapsed to end, so the clock stays at 45s.
+        assert_eq!(times.end, Some(1_700_000_045));
+        let activity = activity_at(Some(&song(45.0, false)), 1_700_000_045, Instant::now());
+        assert_eq!(activity["assets"]["small_text"], "Paused");
+        assert_eq!(activity["timestamps"]["end"], 1_700_000_045);
+    }
+
+    #[test]
+    fn resuming_restarts_the_clock_from_the_paused_position() {
+        let paused = timestamps(1_700_000_045, 45.0, Some(180.0), false);
+        let resumed = timestamps(1_700_000_050, 45.0, Some(180.0), true);
+        assert_eq!(paused.end, Some(1_700_000_045));
+        assert_eq!(resumed.start, 1_700_000_005);
+        assert_eq!(resumed.end, Some(1_700_000_185));
+        assert_eq!(1_700_000_050 - resumed.start, 45);
+    }
+
+    #[test]
+    fn a_new_track_does_not_keep_the_previous_start() {
+        let first = timestamps(1_700_000_090, 90.0, Some(200.0), true);
+        let next = timestamps(1_700_000_090, 0.0, Some(240.0), true);
+        assert_eq!(first.start, 1_700_000_000);
+        assert_eq!(next.start, 1_700_000_090);
+        assert_eq!(next.end, Some(1_700_000_330));
+    }
+
+    #[test]
+    fn ordinary_playback_does_not_republish() {
+        let start = Instant::now();
+        let mut last = song(10.0, true);
+        last.sampled_at = start;
+        let mut next = song(12.0, true);
+        next.sampled_at = start + Duration::from_secs(2);
+        assert!(!should_publish(
+            Some(&last),
+            start,
+            &Some(next),
+            start + Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn a_seek_pause_or_track_change_does_republish() {
+        let start = Instant::now();
+        let mut last = song(10.0, true);
+        last.sampled_at = start;
+
+        let mut seek = song(40.0, true);
+        seek.sampled_at = start + Duration::from_secs(1);
+        assert!(should_publish(
+            Some(&last),
+            start,
+            &Some(seek),
+            start + Duration::from_secs(1)
+        ));
+
+        let mut paused = song(11.0, false);
+        paused.sampled_at = start + Duration::from_secs(1);
+        assert!(should_publish(
+            Some(&last),
+            start,
+            &Some(paused),
+            start + Duration::from_secs(1)
+        ));
+
+        let mut next_track = song(0.0, true);
+        next_track.title = "Other".into();
+        next_track.sampled_at = start + Duration::from_secs(1);
+        assert!(should_publish(
+            Some(&last),
+            start,
+            &Some(next_track),
+            start + Duration::from_secs(1)
+        ));
+
+        assert!(should_publish(Some(&last), start, &None, start));
+        assert!(should_publish(None, start, &Some(last.clone()), start));
+    }
+
+    #[test]
+    fn live_position_advances_only_while_playing() {
+        let start = Instant::now();
+        let mut playing = song(10.0, true);
+        playing.sampled_at = start;
+        let later = start + Duration::from_secs(5);
+        assert!((live_position(&playing, later) - 15.0).abs() < 0.01);
+
+        let mut paused = song(10.0, false);
+        paused.sampled_at = start;
+        assert_eq!(live_position(&paused, later), 10.0);
     }
 }

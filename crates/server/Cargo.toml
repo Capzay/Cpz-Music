@@ -11,7 +11,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 dotenvy = "0.15.7"
 futures-util = "0.3.34"
 hmac = "0.13.0"
-lofty = "0.25.5"
+lofty = "0.26.0"
 moka = { version = "0.12", features = ["future"] }
 notify = "9"
 percent-encoding = "2.3.2"
